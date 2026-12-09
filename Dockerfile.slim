@@ -24,7 +24,6 @@
 
 ARG BASE_IMAGE=ghcr.io/coollabsio/openclaw-base:latest
 ARG NODE_SLIM_IMAGE=node:24-bookworm-slim
-ARG GO_VERSION=1.24.1
 
 # ── Stage 1: pruned application tree ────────────────────────────────────────
 FROM ${BASE_IMAGE} AS app
@@ -98,6 +97,9 @@ RUN set -eux; \
 
 # ── Stage 3: runtime image ─────────────────────────────────────────────────
 FROM ${NODE_SLIM_IMAGE}
+
+# Go toolchain (used by many skills).
+ARG GO_VERSION=1.24.1
 
 ENV NODE_ENV=production
 
