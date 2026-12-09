@@ -46,8 +46,8 @@ RUN set -eux; \
       for f in $(find extensions packages examples ui -maxdepth 2 -name package.json -not -path '*/node_modules/*'); do \
         mkdir -p "/manifests/$(dirname "${f}")"; cp "${f}" "/manifests/${f}"; \
       done; \
-      cp package.json /manifests/package.json; \
     fi; \
+    cp package.json /manifests/package.json; \
     cp pnpm-lock.yaml pnpm-workspace.yaml .npmrc /manifests/; \
     cp -a patches /manifests/patches 2>/dev/null || true; \
     # Development-only trees. The gateway reads none of them at runtime.
