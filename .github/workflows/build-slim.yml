@@ -30,7 +30,10 @@ permissions:
   packages: write
 
 env:
-  BASE_IMAGE: ghcr.io/coollabsio/openclaw-base:latest
+  # Pinned to the OpenClaw version the production container runs. The
+  # upstream "latest" tag has already moved on (2026.12.5), which would turn
+  # a slimming change into an application upgrade.
+  BASE_IMAGE: ghcr.io/coollabsio/openclaw-base:2026.10.9
   IMAGE_NAME: arithmetic-zz/openclaw-slim
 
 jobs:
@@ -56,18 +59,14 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Resolve upstream version
+      - name: Resolve image tag
         id: version
         run: |
           set -euo pipefail
           if [ -n "${{ inputs.tag }}" ]; then
             TAG="${{ inputs.tag }}"
           else
-            VER=$(curl -fsSL --retry 3 \
-              -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
-              https://api.github.com/repos/openclaw/openclaw/releases/latest \
-              | jq -er '.tag_name' | sed 's/^v//')
-            TAG="slim-${VER}"
+            TAG="slim-2026.10.9"
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
@@ -101,6 +100,10 @@ jobs:
           docker run --rm --entrypoint python3 openclaw-slim:ci --version
           echo "== go =="
           docker run --rm --entrypoint go openclaw-slim:ci version
+          echo "== app version matches base image =="
+          version=$(docker run --rm --entrypoint node openclaw-slim:ci /opt/openclaw/app/openclaw.mjs --version)
+          echo "app version: ${version}"
+          printf '%s\n' "$version" | grep -F "2026.10.9"
 
       - name: Size report
         run: |
