@@ -1,0 +1,240 @@
+# Slim runtime image for the OpenClaw gateway container.
+#
+# Why this file exists:
+#   The upstream base image (ghcr.io/coollabsio/openclaw-base) copies the whole
+#   OpenClaw source checkout into the runtime stage. That includes the Git
+#   objects, the TypeScript sources, the UI sources, the test tree, the mobile
+#   apps and a node_modules tree that still carries every dev dependency.
+#   The resulting container image carries roughly 4.3 GB of files that the
+#   running gateway never reads.
+#
+# What this file does:
+#   Stage 1 (app)       Takes the upstream base image, restores the untouched
+#                       package manifests from Git, drops the development-only
+#                       trees and prepares a manifest-only workspace copy.
+#   Stage 2 (prod-deps) Installs the production dependency closure only
+#                       (pnpm --prod, frozen lockfile) and captures the
+#                       workspace-local node_modules of packages/extensions.
+#   Stage 3 (runtime)   Assembles the runtime image from node:24-bookworm-slim
+#                       plus the toolchain the container needs (nginx, Docker
+#                       CLI, GitHub CLI, Go, uv, Linuxbrew) and the pruned
+#                       application tree.
+#
+# Result: same runtime behaviour, substantially less image weight.
+
+ARG BASE_IMAGE=ghcr.io/coollabsio/openclaw-base:latest
+ARG NODE_SLIM_IMAGE=node:24-bookworm-slim
+ARG GO_VERSION=1.24.1
+
+# ── Stage 1: pruned application tree ────────────────────────────────────────
+FROM ${BASE_IMAGE} AS app
+
+RUN set -eux; \
+    cd /opt/openclaw/app; \
+    mkdir -p /manifests; \
+    # The base build relaxes the "openclaw" dependency of the bundled plugins
+    # to "*". The lockfile still records "workspace:*", so a frozen install
+    # would reject the patched manifests. Restore the pristine manifests from
+    # the Git objects that the base image still carries.
+    if [ -d .git ]; then \
+      for f in $(find extensions packages examples ui -maxdepth 2 -name package.json -not -path '*/node_modules/*'); do \
+        git show "HEAD:${f}" > "${f}" 2>/dev/null || true; \
+        mkdir -p "/manifests/$(dirname "${f}")"; \
+        cp "${f}" "/manifests/${f}"; \
+      done; \
+      git show "HEAD:package.json" > package.json 2>/dev/null || true; \
+    else \
+      for f in $(find extensions packages examples ui -maxdepth 2 -name package.json -not -path '*/node_modules/*'); do \
+        mkdir -p "/manifests/$(dirname "${f}")"; cp "${f}" "/manifests/${f}"; \
+      done; \
+      cp package.json /manifests/package.json; \
+    fi; \
+    cp pnpm-lock.yaml pnpm-workspace.yaml .npmrc /manifests/; \
+    cp -a patches /manifests/patches 2>/dev/null || true; \
+    # Development-only trees. The gateway reads none of them at runtime.
+    rm -rf .git src ui test qa apps examples crates vendor .github .agents \
+           .claude .vscode .artifacts CHANGELOG CHANGELOG.md \
+           appcast.xml appcast-arm64.xml appcast-x86_64.xml; \
+    # The dependency tree is replaced by the production closure in stage 2.
+    rm -rf node_modules; \
+    find packages extensions -maxdepth 2 -name node_modules -type d -prune -exec rm -rf {} +; \
+    # Type declarations and source maps are build artefacts, not runtime data.
+    find dist -type f \( -name '*.d.ts' -o -name '*.d.mts' -o -name '*.d.cts' -o -name '*.map' \) -delete; \
+    du -sh /opt/openclaw/app
+
+# ── Stage 2: production dependency closure ──────────────────────────────────
+FROM ${NODE_SLIM_IMAGE} AS prod-deps
+
+RUN apt-get update \
+  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    ca-certificates curl git python3 make g++ \
+  && rm -rf /var/lib/apt/lists/*
+
+RUN corepack enable
+WORKDIR /prod
+COPY --from=app /manifests/ ./
+
+# The upstream install lifecycle scripts expect the full source checkout. The
+# three root lifecycle hooks are irrelevant for a production install and would
+# fail without it, so they are removed from the manifest copy. Dependency
+# lifecycle scripts (native addons) still run.
+RUN node -e "const fs=require('node:fs');const p=JSON.parse(fs.readFileSync('/prod/package.json','utf8'));for(const k of ['postinstall','preinstall','prepare'])delete p.scripts[k];fs.writeFileSync('/prod/package.json',JSON.stringify(p,null,2)+'\n')"
+
+RUN pnpm install --frozen-lockfile --prod \
+      --filter . --filter ./ui --filter './packages/*' --filter './extensions/*'
+
+# Workspace projects keep their own node_modules (pnpm isolated installs).
+# They are captured separately so the runtime tree can carry them without the
+# development closure.
+RUN set -eux; \
+    mkdir -p /overlay; \
+    for d in packages extensions; do \
+      find "$d" -maxdepth 2 -name node_modules -type d | while read -r nm; do \
+        mkdir -p "/overlay/$(dirname "$nm")"; \
+        cp -a "$nm" "/overlay/$nm"; \
+      done; \
+    done; \
+    du -sh /prod/node_modules /overlay
+
+# ── Stage 3: runtime image ─────────────────────────────────────────────────
+FROM ${NODE_SLIM_IMAGE}
+
+ENV NODE_ENV=production
+
+RUN apt-get update \
+  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    ca-certificates curl git file procps \
+    build-essential \
+    python3 python3-pip python3-venv python-is-python3 \
+    nginx apache2-utils \
+  && rm -rf /var/lib/apt/lists/*
+
+# Linuxbrew. The installer refuses to run as root, so it runs as a temp user.
+RUN useradd -m -s /bin/bash linuxbrew \
+  && mkdir -p /home/linuxbrew/.linuxbrew \
+  && chown -R linuxbrew:linuxbrew /home/linuxbrew
+USER linuxbrew
+RUN NONINTERACTIVE=1 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+USER root
+RUN chmod -R a+rx /home/linuxbrew/.linuxbrew
+ENV HOMEBREW_PREFIX="/home/linuxbrew/.linuxbrew" \
+    HOMEBREW_CELLAR="/home/linuxbrew/.linuxbrew/Cellar" \
+    HOMEBREW_REPOSITORY="/home/linuxbrew/.linuxbrew/Homebrew" \
+    PATH="/home/linuxbrew/.linuxbrew/bin:/home/linuxbrew/.linuxbrew/sbin:${PATH}"
+
+# Go (used by many skills).
+RUN curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-$(dpkg --print-architecture).tar.gz" | tar -C /usr/local -xz
+ENV PATH="/usr/local/go/bin:${PATH}"
+
+# uv (fast Python package manager, used by Python-based skills).
+RUN curl -fsSL https://astral.sh/uv/install.sh | sh
+ENV PATH="/root/.local/bin:${PATH}"
+RUN if [ ! -e /root/.local/bin/uvx ]; then ln -s uv /root/.local/bin/uvx; fi
+
+# Ensure tool paths survive a login-shell PATH reset.
+RUN printf '%s\n' \
+    'export PATH="/home/linuxbrew/.linuxbrew/bin:/home/linuxbrew/.linuxbrew/sbin:/usr/local/go/bin:/root/.local/bin:$PATH"' \
+    > /etc/profile.d/custom-tools.sh \
+  && chmod +x /etc/profile.d/custom-tools.sh
+
+# The pruned application tree plus the production dependency closure.
+COPY --from=app /opt/openclaw/app /opt/openclaw/app
+COPY --from=prod-deps /prod/node_modules /opt/openclaw/app/node_modules
+COPY --from=prod-deps /overlay /opt/openclaw/app
+
+# Compiled JS in dist/ resolves ../../ relative to import.meta.url.
+# Files in /opt/openclaw/app/dist/ resolve ../../ to /opt/openclaw/.
+RUN ln -s /opt/openclaw/app/docs /opt/openclaw/docs \
+  && ln -s /opt/openclaw/app/package.json /opt/openclaw/package.json \
+  && if [ -d /opt/openclaw/app/assets ]; then ln -s /opt/openclaw/app/assets /opt/openclaw/assets; fi
+
+# Docker client only. Agent sandboxing shells out to `docker` and creates
+# sibling containers on the host engine through a mounted socket.
+ARG DOCKER_CLI_VERSION=29.9.1
+RUN set -eux; \
+    arch="$(dpkg --print-architecture)"; \
+    case "$arch" in \
+      amd64) docker_arch="x86_64" ;; \
+      arm64) docker_arch="aarch64" ;; \
+      *) echo "unsupported architecture for docker CLI: ${arch}" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL "https://download.docker.com/linux/static/stable/${docker_arch}/docker-${DOCKER_CLI_VERSION}.tgz" \
+      | tar -xz -C /tmp docker/docker; \
+    install -d /usr/local/libexec; \
+    install -m 0755 /tmp/docker/docker /usr/local/libexec/openclaw-docker; \
+    rm -rf /tmp/docker
+
+# OpenClaw's GitHub device sign-in and agent commands need gh on the gateway PATH.
+RUN set -eux; \
+    version="2.103.3"; \
+    arch="$(dpkg --print-architecture)"; \
+    case "$arch" in \
+      amd64) checksum="4c806978ffce1cec70853302a56d70ac6da4f19bae7adca4e1a8ab00633dd91d" ;; \
+      arm64) checksum="ee32df2323c8847f5fac6cb6b4b69ca75828e9329a8f22f677021f7b3306ce63" ;; \
+      *) echo "unsupported architecture for GitHub CLI: ${arch}" >&2; exit 1 ;; \
+    esac; \
+    archive="gh_${version}_linux_${arch}"; \
+    tmp="$(mktemp -d)"; \
+    cd "$tmp"; \
+    curl -fsSL --retry 3 -o "${archive}.tar.gz" "https://github.com/cli/cli/releases/download/v${version}/${archive}.tar.gz"; \
+    printf '%s  %s\n' "$checksum" "${archive}.tar.gz" | sha256sum -c -; \
+    tar -xzf "${archive}.tar.gz" "${archive}/bin/gh"; \
+    install -m 0755 "${archive}/bin/gh" /usr/local/bin/gh; \
+    cd /; \
+    rm -rf "$tmp"
+
+COPY scripts/ /app/scripts/
+# Re-install the CLI wrapper from this repo so an older base image still refuses
+# `openclaw update`. Wrap npm so `npm i -g openclaw` stops before EEXIST.
+# `docker` on PATH is the sandbox client wrapper, not the engine.
+RUN chmod +x /app/scripts/*.sh /app/scripts/docker-cli.js \
+  && ln -sf /app/scripts/docker-cli.js /usr/local/bin/docker \
+  && mkdir -p /usr/local/lib/openclaw \
+  && cp /app/scripts/image-update-guard.sh /usr/local/lib/openclaw/image-update-guard.sh \
+  && cp /app/scripts/openclaw-bin.sh /usr/local/bin/openclaw \
+  && rm -f /usr/local/bin/npm \
+  && cp /app/scripts/npm-guard.sh /usr/local/bin/npm \
+  && chmod 755 /usr/local/bin/openclaw /usr/local/bin/npm /usr/local/lib/openclaw/image-update-guard.sh \
+  && test ! -L /usr/local/bin/npm \
+  && test -f /usr/local/lib/node_modules/npm/bin/npm-cli.js \
+  && head -1 /usr/local/lib/node_modules/npm/bin/npm-cli.js | grep -q node
+
+# /data/venv is created at startup and must stay ahead of Debian's python3/pip.
+# uv tool installs (Control UI skill installer) write executables to UV_TOOL_BIN_DIR,
+# not UV_TOOL_DIR. The default bin dir is ~/.local/bin, which is not on PATH.
+# Keep the bin dir beside the tool dir: uv treats every child of UV_TOOL_DIR as a tool.
+ENV NPM_CONFIG_PREFIX="/data/npm-global" \
+    UV_TOOL_DIR="/data/uv/tools" \
+    UV_TOOL_BIN_DIR="/data/uv/bin" \
+    UV_CACHE_DIR="/data/uv/cache" \
+    UV_PYTHON_INSTALL_DIR="/data/uv/python" \
+    VIRTUAL_ENV="/data/venv" \
+    GOPATH="/data/go" \
+    PATH="/data/venv/bin:/data/npm-global/bin:/data/uv/bin:/data/go/bin:${PATH}"
+
+# The node image sets HOME=/root. OpenClaw stores chat history under
+# ~/.openclaw unless these are set for every process, including `docker exec`
+# and Coolify terminals, which do not inherit entrypoint exports. /root is not
+# on the /data volume, so those sessions disappear when the container is recreated.
+ENV HOME=/data \
+    OPENCLAW_HOME=/data \
+    OPENCLAW_STATE_DIR=/data/.openclaw \
+    OPENCLAW_WORKSPACE_DIR=/data/workspace
+
+ENV PORT=8080
+EXPOSE 8080
+
+# Build-time smoke test: the CLI must start with the pruned tree. A broken
+# pruning fails here instead of in production.
+RUN node /opt/openclaw/app/openclaw.mjs --version
+
+# /healthz is the gateway live probe and returns 503 until that port accepts
+# connections. First boot copies Linuxbrew onto the volume, then runs
+# configure.js, doctor --fix, and the gateway. The startup page allows a few
+# minutes for that. Failures during start-period do not count, and the first
+# success marks the container healthy immediately, so a slow boot is not
+# unhealthy and a later gateway death still trips --retries.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=300s --retries=3 \
+  CMD curl -f http://localhost:${PORT:-8080}/healthz || exit 1
+
+ENTRYPOINT ["/app/scripts/entrypoint.sh"]

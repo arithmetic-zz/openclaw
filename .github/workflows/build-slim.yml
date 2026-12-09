@@ -1,0 +1,136 @@
+name: Build Slim OpenClaw Image
+
+# Builds the pruned runtime image (Dockerfile.slim), validates it and reports
+# the size difference against the upstream base image. The upstream base image
+# carries the full source checkout (~4.3 GB of app tree); the slim image keeps
+# the runtime behaviour and drops everything the gateway never reads.
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Publish the image to ghcr.io/arithmetic-zz'
+        required: false
+        default: false
+        type: boolean
+      tag:
+        description: 'Image tag (empty = slim-<upstream version>)'
+        required: false
+        type: string
+  push:
+    branches:
+      - main
+    paths:
+      - 'Dockerfile.slim'
+      - 'scripts/**'
+      - '.github/workflows/build-slim.yml'
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  BASE_IMAGE: ghcr.io/coollabsio/openclaw-base:latest
+  IMAGE_NAME: arithmetic-zz/openclaw-slim
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Pull base image (size reference)
+        run: docker pull "${{ env.BASE_IMAGE }}"
+
+      - name: Login to ghcr.io
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish }}
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve upstream version
+        id: version
+        run: |
+          set -euo pipefail
+          if [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            VER=$(curl -fsSL --retry 3 \
+              -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+              https://api.github.com/repos/openclaw/openclaw/releases/latest \
+              | jq -er '.tag_name' | sed 's/^v//')
+            TAG="slim-${VER}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Build slim image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile.slim
+          platforms: linux/amd64
+          build-args: |
+            BASE_IMAGE=${{ env.BASE_IMAGE }}
+          load: true
+          tags: |
+            ghcr.io/${{ env.IMAGE_NAME }}:${{ steps.version.outputs.tag }}
+            openclaw-slim:ci
+
+      - name: Smoke test
+        run: |
+          set -euo pipefail
+          echo "== openclaw --version =="
+          docker run --rm --entrypoint node openclaw-slim:ci /opt/openclaw/app/openclaw.mjs --version
+          echo "== wrapper /usr/local/bin/openclaw --version =="
+          docker run --rm --entrypoint /usr/local/bin/openclaw openclaw-slim:ci --version
+          echo "== gh --version =="
+          docker run --rm --entrypoint gh openclaw-slim:ci --version
+          echo "== nginx -v =="
+          docker run --rm --entrypoint nginx openclaw-slim:ci -v
+          echo "== python3 =="
+          docker run --rm --entrypoint python3 openclaw-slim:ci --version
+          echo "== go =="
+          docker run --rm --entrypoint go openclaw-slim:ci version
+
+      - name: Size report
+        run: |
+          set -euo pipefail
+          BASE=$(docker image inspect "${BASE_IMAGE}" --format '{{.Size}}' 2>/dev/null || echo 0)
+          SLIM=$(docker image inspect openclaw-slim:ci --format '{{.Size}}')
+          echo "base image bytes : ${BASE}"
+          echo "slim image bytes : ${SLIM}"
+          {
+            echo "### Slim image size"
+            echo ""
+            echo "| image | bytes | human |"
+            echo "|---|---|---|"
+            echo "| upstream base | ${BASE} | $(numfmt --to=iec --suffix=B "${BASE}") |"
+            echo "| slim | ${SLIM} | $(numfmt --to=iec --suffix=B "${SLIM}") |"
+            if [ "${BASE}" -gt 0 ]; then
+              echo ""
+              echo "Reduction: $(( (BASE - SLIM) * 100 / BASE )) %"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Push image
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish }}
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile.slim
+          platforms: linux/amd64,linux/arm64
+          build-args: |
+            BASE_IMAGE=${{ env.BASE_IMAGE }}
+          push: true
+          tags: |
+            ghcr.io/${{ env.IMAGE_NAME }}:${{ steps.version.outputs.tag }}
+          cache-from: type=gha,scope=slim
+          cache-to: type=gha,mode=max,scope=slim
